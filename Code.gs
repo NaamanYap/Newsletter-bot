@@ -35,7 +35,13 @@ const CONFIG = {
   ],
   MAX_FEED_ITEMS:      8,        // newest items kept per RSS feed
   MAX_FEED_CHARS:      60000,    // total text from feeds given to Gemini
+  // If Gemini's digest isn't valid JSON, it is asked once more on the lighter model, but only when the run
+  // is younger than this; Apps Script stops every run at 6 minutes.
+  JSON_RETRY_MAX_ELAPSED_SECONDS: 240,
 };
+
+// Apps Script runs the top-level code at the start of every execution, so this is when the current run began.
+const RUN_STARTED_MS_ = Date.now();
 
 
 
@@ -558,18 +564,40 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images) {
     }
   };
 
-  return JSON.parse(callGemini_(payload, 8).trim());
+  // Now and then Gemini returns a digest that isn't valid JSON (an unescaped quote in a headline, say).
+  // Asking again usually fixes it, so try once more on the faster model if there's time left.
+  var reply = callGemini_(payload, 8);
+  try {
+    return parseGeminiJson_(reply);
+  } catch (err) {
+    var elapsedSeconds = Math.round((Date.now() - RUN_STARTED_MS_) / 1000);
+    if (!CONFIG.GEMINI_FALLBACK_MODEL || elapsedSeconds > CONFIG.JSON_RETRY_MAX_ELAPSED_SECONDS) throw err;
+    Logger.log('⚠️ Gemini returned invalid JSON (' + err.message + ') after ' + elapsedSeconds +
+      's. Asking ' + CONFIG.GEMINI_FALLBACK_MODEL + ' once more…');
+    return parseGeminiJson_(callGemini_(payload, 0, [CONFIG.GEMINI_FALLBACK_MODEL]));
+  }
+}
+
+// Parses Gemini's JSON reply, tolerating a ```json fence around it.
+function parseGeminiJson_(text) {
+  var cleaned = String(text).trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '');
+  return JSON.parse(cleaned);
 }
 
 // Sends a generateContent request and returns the reply text, retrying while Gemini is busy.
-function callGemini_(payload, maxRetries) {
+// models overrides which models are tried (alternating); by default the main model, then the lighter one.
+function callGemini_(payload, maxRetries, models) {
   const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   if (!apiKey) throw new Error('GEMINI_API_KEY not set in Script Properties.');
 
   // A busy model often stays busy for minutes, so retries alternate between the main and the lighter model
   // rather than waiting on one that may be overloaded too.
-  var models = [CONFIG.GEMINI_MODEL];
-  if (CONFIG.GEMINI_FALLBACK_MODEL) models.push(CONFIG.GEMINI_FALLBACK_MODEL);
+  if (!models || !models.length) {
+    models = [CONFIG.GEMINI_MODEL];
+    if (CONFIG.GEMINI_FALLBACK_MODEL) models.push(CONFIG.GEMINI_FALLBACK_MODEL);
+  }
 
   var baseDelay = 3000;
   var maxDelay = 20000;
@@ -612,8 +640,12 @@ function callGemini_(payload, maxRetries) {
   var data = JSON.parse(response.getContentText());
   var rawText = "";
 
+  // A reply can come in several parts; join their text, leaving out any thought summaries.
   if (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) {
-    rawText = data.candidates[0].content.parts[0].text;
+    rawText = data.candidates[0].content.parts
+      .filter(function(p) { return p && !p.thought && typeof p.text === 'string'; })
+      .map(function(p) { return p.text; })
+      .join('');
   }
 
   if (!rawText) throw new Error('Gemini response was empty or structural parsing failed.');
