@@ -81,6 +81,7 @@ Edit the `CONFIG` block at the top of `Code.gs`. The main settings:
 | `MAX_IMAGES` | `40` | Newsletter images shown to Gemini |
 | `RSS_FEEDS` | 6 feeds | Other outlets to read; add or remove any |
 | `MAX_FEED_ITEMS` | `8` | Newest items kept per feed |
+| `MAX_IMAGES_PER_FEED` | `5` | Pictures offered to Gemini per feed. Items whose feed has no picture (e.g. Al Jazeera) get their article page's preview picture; FT pages block scripts, so FT stays without |
 | `CHAT_HISTORY_DAYS` | `7` | How far back the bot looks when answering questions |
 | `CHAT_MEMORY_TURNS` | `6` | Earlier questions and answers kept for follow-ups |
 

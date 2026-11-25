@@ -12,6 +12,8 @@ const CONFIG = {
   // Newsletter charts/photos, downloaded and shown to Gemini so it can match them to stories.
   MAX_IMAGES:          40,
   MAX_FEED_IMAGES:     30,       // pictures taken from news feed items, on top of the newsletter images
+  MAX_IMAGES_PER_FEED: 5,        // so the feeds listed last (e.g. Al Jazeera) still get pictures under MAX_FEED_IMAGES
+  FEED_IMAGE_WIDTH:    800,      // pictures from article pages are requested at this width where the site allows it
   MIN_IMAGE_WIDTH:     150,      // images declared narrower than this (icons, headshots, pixels) are skipped
   IMAGE_CONTEXT_CHARS: 240,      // text kept either side of an image, as a hint alongside the image itself
   MIN_IMAGE_BYTES:     2000,     // smaller downloads are tracking pixels or spacers, whatever their URL
@@ -180,7 +182,7 @@ function fetchNewsFeeds_() {
   }));
 
   let combined   = '';
-  const images   = [];
+  let images     = [];
   const seenSrcs = {};
   sources.forEach(function(src, i) {
     try {
@@ -192,21 +194,95 @@ function fetchNewsFeeds_() {
       Logger.log('  ' + src.name + ': ' + items.length + ' items');
       if (!items.length) return;
       let block = '\n\n=== NEWS FEED ===\nSource: ' + src.name + '\n';
+      let feedImages = 0;
       items.forEach(function(item) {
         block += '\n- ' + item.title + (item.source ? ' (' + item.source + ')' : '') +
           (item.byline ? '\n  By ' + item.byline : '') + (item.text ? '\n  ' + item.text : '') + '\n';
-        if (item.image && !seenSrcs[item.image] && images.length < CONFIG.MAX_FEED_IMAGES) {
-          seenSrcs[item.image] = true;
-          images.push({ src: item.image, alt: '', subject: src.name, before: item.title,
-            after: (item.text || '').slice(0, CONFIG.IMAGE_CONTEXT_CHARS), feed: true });
-        }
+        if (feedImages >= CONFIG.MAX_IMAGES_PER_FEED || images.length >= CONFIG.MAX_FEED_IMAGES) return;
+        if (item.image && seenSrcs[item.image]) return;
+        if (!item.image && !item.link) return;
+        if (item.image) seenSrcs[item.image] = true;
+        // An item without a picture keeps its link; its article page's picture is looked up below.
+        images.push({ src: item.image || '', link: item.image ? '' : item.link, alt: '', subject: src.name,
+          before: item.title, after: (item.text || '').slice(0, CONFIG.IMAGE_CONTEXT_CHARS), feed: true });
+        feedImages++;
       });
       combined += block;
     } catch (err) {
       Logger.log('  ⚠ ' + src.name + ' skipped: ' + err.message);
     }
   });
+
+  fillImagesFromArticlePages_(images);
+  // Drop items whose page had no picture, and page pictures that repeat one already listed.
+  images = images.filter(function(img) {
+    const fromPage = !!img.link;
+    delete img.link;
+    if (!img.src) return false;
+    if (fromPage) {
+      if (seenSrcs[img.src]) return false;
+      seenSrcs[img.src] = true;
+    }
+    return true;
+  });
   return { text: combined.substring(0, CONFIG.MAX_FEED_CHARS), images: images };
+}
+
+// Feeds such as Al Jazeera's carry no pictures, but their article pages name one for link previews
+// (og:image / twitter:image). Pages are fetched in parallel; a page that fails or is blocked just has no picture.
+function fillImagesFromArticlePages_(images) {
+  const pending = images.filter(function(img) { return !img.src && /^https:\/\//i.test(img.link || ''); });
+  if (!pending.length) return;
+  const requests = pending.map(function(img) {
+    return { url: img.link, muteHttpExceptions: true, followRedirects: true };
+  });
+
+  let responses;
+  try {
+    responses = UrlFetchApp.fetchAll(requests);
+  } catch (err) {
+    responses = requests.map(function(r) {
+      try { return UrlFetchApp.fetch(r.url, { muteHttpExceptions: true, followRedirects: true }); } catch (e) { return null; }
+    });
+  }
+
+  let found = 0;
+  pending.forEach(function(img, i) {
+    const res = responses[i];
+    if (!res || res.getResponseCode() !== 200) return;
+    const src = pageShareImage_(res.getContentText());
+    if (!src) return;
+    img.src = smallerImageUrl_(src);
+    found++;
+  });
+  Logger.log('  ↳ pictures from article pages: ' + found + ' of ' + pending.length);
+}
+
+// The page's link-preview picture, skipping site logos and other junk.
+function pageShareImage_(html) {
+  const head   = String(html || '').slice(0, 400000);
+  const tags   = head.match(/<meta\b[^>]*>/gi) || [];
+  const wanted = ['og:image:secure_url', 'og:image', 'og:image:url', 'twitter:image', 'twitter:image:src'];
+  let best = '', bestRank = wanted.length;
+  tags.forEach(function(tag) {
+    const key  = (htmlAttr_(tag, 'property') || htmlAttr_(tag, 'name')).toLowerCase().trim();
+    const rank = wanted.indexOf(key);
+    if (rank < 0 || rank >= bestRank) return;
+    const url = decodeEntities_(htmlAttr_(tag, 'content')).trim().replace(/^http:/i, 'https:');
+    if (!/^https:\/\//i.test(url) || JUNK_IMAGE_SRC.test(url)) return;
+    best = url; bestRank = rank;
+  });
+  return best;
+}
+
+// Share pictures are often 1920 px wide. Sites that size images with ?resize=W,H (Al Jazeera, other WordPress
+// sites) are asked for FEED_IMAGE_WIDTH instead, so more pictures fit in Gemini's image budget.
+function smallerImageUrl_(url) {
+  return url.replace(/([?&]resize=)(\d+)(%2C|,)(\d+)/i, function(all, key, w, sep, h) {
+    w = parseInt(w, 10); h = parseInt(h, 10);
+    if (!w || w <= CONFIG.FEED_IMAGE_WIDTH) return all;
+    return key + CONFIG.FEED_IMAGE_WIDTH + sep + Math.round(h * CONFIG.FEED_IMAGE_WIDTH / w);
+  });
 }
 
 // Reads RSS 2.0 <item>s and Atom <entry>s.
@@ -224,8 +300,21 @@ function parseRssItems_(xml) {
       text:  htmlToText_(node.getChildText('description', ns) || node.getChildText('summary', ns) || ''),
       date:  date && !isNaN(date) ? date : null,
       image: rssItemImage_(node, ns),
+      link:  rssItemLink_(node, ns),
     };
   }).filter(function(item) { return item.title; });
+}
+
+// RSS gives the article URL as <link> text; Atom as <link rel="alternate" href="…">.
+function rssItemLink_(node, ns) {
+  const text = (node.getChildText('link', ns) || '').trim();
+  if (text) return text;
+  const links = node.getChildren('link', ns).filter(function(el) {
+    const rel = el.getAttribute('rel');
+    return !rel || rel.getValue() === 'alternate';
+  });
+  const href = links.length ? links[0].getAttribute('href') : null;
+  return href ? href.getValue().trim() : '';
 }
 
 // The item's own picture: the widest media:content/media:thumbnail, an image enclosure, or an <img> in its description.
