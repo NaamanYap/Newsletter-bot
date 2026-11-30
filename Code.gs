@@ -649,6 +649,8 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images) {
     contents: [{ parts: parts }],
     generationConfig: {
       responseMimeType: "application/json",
+      // A schema makes Gemini's decoder produce well-formed JSON, so quotes inside stories get escaped.
+      responseSchema: DIGEST_SCHEMA_,
       temperature: 0.1
     }
   };
@@ -667,12 +669,95 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images) {
   }
 }
 
+// The shape of the digest Gemini returns (see the prompt in summarizeWithGemini_).
+const DIGEST_SCHEMA_ = {
+  type: 'OBJECT',
+  properties: {
+    sections: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          emoji:    { type: 'STRING' },
+          title:    { type: 'STRING' },
+          byline:   { type: 'STRING' },
+          date:     { type: 'STRING' },
+          articles: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              properties: {
+                headline: { type: 'STRING' },
+                body:     { type: 'STRING' },
+                quickHit: { type: 'STRING' },
+                image:    { type: 'STRING' },
+              },
+              required: ['headline', 'body', 'quickHit'],
+              propertyOrdering: ['headline', 'body', 'quickHit', 'image'],
+            },
+          },
+        },
+        required: ['emoji', 'title', 'articles'],
+        propertyOrdering: ['emoji', 'title', 'byline', 'date', 'articles'],
+      },
+    },
+  },
+  required: ['sections'],
+};
+
 // Parses Gemini's JSON reply, tolerating a ```json fence around it.
+// If it still isn't valid JSON, tries again after repairing the usual slips (see repairGeminiJson_).
 function parseGeminiJson_(text) {
   var cleaned = String(text).trim()
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/, '');
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch (err) {
+    try {
+      var repaired = JSON.parse(repairGeminiJson_(cleaned));
+      Logger.log('⚠️ Gemini returned invalid JSON (' + err.message + '); repaired it.');
+      return repaired;
+    } catch (ignored) {
+      throw err; // report the original error, which points at Gemini's slip
+    }
+  }
+}
+
+// Fixes the slips Gemini makes inside string values: an unescaped double quote
+// (e.g. a quoted remark in a story body) and raw line breaks or tabs.
+// A quote counts as the end of a string only if what follows could come after a value or key.
+function repairGeminiJson_(text) {
+  var out = '';
+  var inString = false;
+  for (var i = 0; i < text.length; i++) {
+    var c = text[i];
+    if (!inString) {
+      out += c;
+      if (c === '"') inString = true;
+      continue;
+    }
+    if (c === '\\') { out += c + (text[i + 1] || ''); i++; continue; }
+    if (c === '\n') { out += '\\n'; continue; }
+    if (c === '\r') { out += '\\r'; continue; }
+    if (c === '\t') { out += '\\t'; continue; }
+    if (c !== '"') { out += c; continue; }
+    if (endsJsonString_(text, i + 1)) {
+      out += c;
+      inString = false;
+    } else {
+      out += '\\"';
+    }
+  }
+  return out;
+}
+
+// Whether a quote followed by text[from...] closes a JSON string rather than sitting inside one.
+function endsJsonString_(text, from) {
+  var rest = text.slice(from);
+  if (/^\s*$/.test(rest)) return true;            // end of the reply
+  if (/^\s*[:}\]]/.test(rest)) return true;       // after a key, or the last value in an object/array
+  return /^\s*,\s*["{\[\]}\d\-tfn]/.test(rest);   // a comma, then the next key or value
 }
 
 // Sends a generateContent request and returns the reply text, retrying while Gemini is busy.
