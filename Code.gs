@@ -1,5 +1,5 @@
 const CONFIG = {
-  GEMINI_MODEL:    'gemini-2.5-flash',
+  GEMINI_MODEL:    'gemini-3.5-flash',
   GEMINI_FALLBACK_MODEL: 'gemini-3.5-flash-lite', // retries alternate with the main model while Gemini is busy
   TRIGGER_HOUR:    8,
   LOOKBACK_HOURS:  12,  // rolling window: each brief covers exactly this many hours before it runs
