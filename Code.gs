@@ -1,6 +1,6 @@
 const CONFIG = {
   GEMINI_MODEL:    'gemini-2.5-flash',
-  GEMINI_FALLBACK_MODEL: 'gemini-2.5-flash-lite', // retries alternate with the main model while Gemini is busy
+  GEMINI_FALLBACK_MODEL: 'gemini-3.5-flash-lite', // retries alternate with the main model while Gemini is busy
   TRIGGER_HOUR:    8,
   LOOKBACK_HOURS:  12,  // rolling window: each brief covers exactly this many hours before it runs
   MAX_EMAILS:      30,  // newest threads per Gmail search; high enough that a busy day doesn't push newsletters out
@@ -794,6 +794,15 @@ function callGemini_(payload, maxRetries, models) {
       // Timeouts and dropped connections surface as exceptions; treat them like a busy server.
       status = 0;
       errorText = String(e);
+    }
+
+    // A 404 means Google has retired the model. Drop it and carry on with the others, without using up an attempt,
+    // rather than failing the whole run while the main model is merely busy.
+    if (status === 404 && models.length > 1) {
+      Logger.log('⚠️ Gemini model ' + model + ' is unavailable (HTTP 404); update CONFIG. Continuing without it.');
+      models = models.filter(function(m) { return m !== model; });
+      attempt--;
+      continue;
     }
 
     if (status === 200) {

@@ -71,7 +71,7 @@ Edit the `CONFIG` block at the top of `Code.gs`. The main settings:
 | Key | Default | What it does |
 | --- | --- | --- |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Model that writes the digest |
-| `GEMINI_FALLBACK_MODEL` | `gemini-2.5-flash-lite` | Model used for retries when the main one is busy |
+| `GEMINI_FALLBACK_MODEL` | `gemini-3.5-flash-lite` | Model used for retries when the main one is busy |
 | `TRIGGER_HOUR` | `8` | Hour of the morning run |
 | `LOOKBACK_HOURS` | `12` | How far back each digest reads Gmail |
 | `MAX_EMAILS` | `30` | Newest threads per Gmail search |
