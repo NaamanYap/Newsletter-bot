@@ -2,7 +2,8 @@ const CONFIG = {
   GEMINI_MODEL:    'gemini-3.5-flash',
   GEMINI_FALLBACK_MODEL: 'gemini-3.5-flash-lite', // retries alternate with the main model while Gemini is busy
   TRIGGER_HOUR:    8,
-  LOOKBACK_HOURS:  12,  // rolling window: each brief covers exactly this many hours before it runs
+  LOOKBACK_HOURS:  12,  // how far back a Refresh or manual run reads; scheduled briefs read from the previous scheduled run
+  MAX_LOOKBACK_HOURS: 24, // a scheduled brief never reads further back than this, e.g. after a missed run
   MAX_EMAILS:      30,  // newest threads per Gmail search; high enough that a busy day doesn't push newsletters out
   MAX_BODY_CHARS:  12500,
   NOTIFY_EMAIL:    'naamanyap@gmail.com',
@@ -58,7 +59,7 @@ function generateBloombergBrief(e) {
     const hour = new Date().getHours(); // Get current hour
 
     // 1–3. Fetch emails, summarize with Gemini, save to Drive
-    const built     = buildDigest_(hour < 14 ? 'Morning' : 'Evening');
+    const built     = buildDigest_(hour < 14 ? 'Morning' : 'Evening', scheduledCutoff_());
     const digest    = built.digest;
     const dateLabel = built.dateLabel;
     const file      = built.file;
@@ -78,6 +79,10 @@ function generateBloombergBrief(e) {
     // 4. Notify on Telegram with a teaser + link to the full reading page
     Logger.log('📤 Sending digest link to Telegram…');
     sendDigestNotification_(digest, dateLabel, hour, link);
+    // Only trigger runs move the mark, so a test run from the editor doesn't take emails from the next brief.
+    if (e && e.triggerUid) {
+      PropertiesService.getScriptProperties().setProperty('LAST_SCHEDULED_RUN', String(RUN_STARTED_MS_));
+    }
     Logger.log('✅ Done! Digest saved and link sent to Telegram.');
 
   } catch (err) {
@@ -87,13 +92,30 @@ function generateBloombergBrief(e) {
   }
 }
 
+// Where a scheduled brief starts reading: when the previous scheduled run started, so every email and feed item
+// lands in exactly one brief. A fixed window left a hole: the 13 hours from the evening run to the next morning run
+// were read only 12 hours back, so anything sent around 19:30–20:30 (lately Bloomberg's Americas morning
+// briefing) was never read. With no previous run on record it reads 13 hours, the longer gap between the two runs.
+function scheduledCutoff_() {
+  const last = Number(PropertiesService.getScriptProperties().getProperty('LAST_SCHEDULED_RUN'));
+  const earliest = Date.now() - CONFIG.MAX_LOOKBACK_HOURS * 3600 * 1000;
+  if (!last || last > Date.now()) return new Date(Date.now() - 13 * 3600 * 1000);
+  return new Date(Math.max(last, earliest));
+}
+
+function lookbackCutoff_() {
+  return new Date(Date.now() - CONFIG.LOOKBACK_HOURS * 3600 * 1000);
+}
+
 // Fetch → summarize → save. Shared by the scheduled briefs and the Wire Room's Refresh button.
-function buildDigest_(edition) {
+function buildDigest_(edition, cutoff) {
+  cutoff = cutoff || lookbackCutoff_();
+  Logger.log('🕒 Reading from ' + formatDate_(cutoff, 'yyyy-MM-dd HH:mm'));
   const dateLabel = formatDate_(new Date(), 'MMMM d, yyyy');
 
   // 1. Fetch Bloomberg emails
   Logger.log('📬 Searching Gmail for Bloomberg emails…');
-  const emails       = fetchBloombergEmails_();
+  const emails       = fetchBloombergEmails_(cutoff);
   const emailContent = emails.text;
   const hasEmails    = emailContent.trim().length > 100;
   Logger.log(hasEmails
@@ -101,7 +123,7 @@ function buildDigest_(edition) {
     : '⚠ No emails found');
 
   Logger.log('📰 Reading news feeds…');
-  const feeds       = fetchNewsFeeds_();
+  const feeds       = fetchNewsFeeds_(cutoff);
   const feedContent = feeds.text;
   const hasContent  = hasEmails || feedContent.length > 0;
   if (!hasContent) Logger.log('⚠ Nothing found — generating empty state');
@@ -129,8 +151,8 @@ function buildDigest_(edition) {
   return { digest: digest, dateLabel: dateLabel, file: file };
 }
 
-function fetchBloombergEmails_() {
-  const cutoff = new Date(Date.now() - CONFIG.LOOKBACK_HOURS * 60 * 60 * 1000);
+function fetchBloombergEmails_(cutoff) {
+  cutoff = cutoff || lookbackCutoff_();
   // Gmail reads a date-only after: as midnight Pacific time; seconds since 1970 give an exact, time-zone-free cutoff.
   const afterStr = String(Math.floor(cutoff.getTime() / 1000));
 
@@ -175,11 +197,11 @@ function fetchBloombergEmails_() {
 }
 
 // ── NEWS FEEDS ───────────────────────────────────────────────────
-// Headlines from public RSS feeds, from the same LOOKBACK_HOURS window as the emails.
+// Headlines from public RSS feeds, from the same window as the emails.
 // A source that fails is logged and skipped, so one broken feed never fails the brief.
 
-function fetchNewsFeeds_() {
-  const cutoff = new Date(Date.now() - CONFIG.LOOKBACK_HOURS * 60 * 60 * 1000);
+function fetchNewsFeeds_(cutoff) {
+  cutoff = cutoff || lookbackCutoff_();
   const sources = CONFIG.RSS_FEEDS.map(function(feed) {
     return { name: feed.name, request: { url: feed.url }, parse: parseRssItems_ };
   });

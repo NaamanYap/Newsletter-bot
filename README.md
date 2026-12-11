@@ -10,7 +10,7 @@ This entire project requires $0 and leverages Google's free API keys, Bloomberg'
 
 ## How it works
 
-1. **Fetch** — searches Gmail for Bloomberg newsletters received in the last `LOOKBACK_HOURS`, skips duplicate threads and older editions, and extracts the text plus any charts and photos. It also reads the RSS feeds in `CONFIG.RSS_FEEDS` (BBC, NYT, MarketWatch, FT, Al Jazeera).
+1. **Fetch** — searches Gmail for Bloomberg newsletters received since the previous scheduled run (so every email lands in exactly one digest), skips duplicate threads and older editions, and extracts the text plus any charts and photos. It also reads the RSS feeds in `CONFIG.RSS_FEEDS` (BBC, NYT, MarketWatch, FT, Al Jazeera).
 2. **Summarise** — sends the text and images to Gemini, which returns JSON with `sections` (each holding articles, with an image where one matches) and quick hits. Each newsletter and each outlet gets its own section. If Gemini is busy, it retries on the lighter `GEMINI_FALLBACK_MODEL`.
 3. **Save** — writes the digest as a JSON file to the `Wire Room Digest Archive` folder in your Google Drive, with its images in an `Images` subfolder.
 4. **Deliver** — sends a short Telegram message (section and story count) with an **Open Wire Room** button that opens the digest as a reading page inside Telegram.
@@ -73,7 +73,8 @@ Edit the `CONFIG` block at the top of `Code.gs`. The main settings:
 | `GEMINI_MODEL` | `gemini-3.5-flash` | Model that writes the digest |
 | `GEMINI_FALLBACK_MODEL` | `gemini-3.5-flash-lite` | Model used for retries when the main one is busy |
 | `TRIGGER_HOUR` | `8` | Hour of the morning run |
-| `LOOKBACK_HOURS` | `12` | How far back each digest reads Gmail |
+| `LOOKBACK_HOURS` | `12` | How far back a Refresh or a run from the editor reads; scheduled digests read from the previous scheduled run |
+| `MAX_LOOKBACK_HOURS` | `24` | The furthest back a scheduled digest reads, e.g. after a missed run |
 | `MAX_EMAILS` | `30` | Newest threads per Gmail search |
 | `MAX_BODY_CHARS` | `12500` | Text kept from each newsletter |
 | `NOTIFY_EMAIL` | — | Where failure alerts go |
