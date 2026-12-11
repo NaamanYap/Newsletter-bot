@@ -1605,8 +1605,9 @@ function sendFailureAlert_(err) {
 // and Web) they stay in the frame, since replacing the whole window there would leave Telegram.
 const FULL_PAGE_LINKS_SCRIPT = `<script>
   (function(){
+    // Google nests the page two frames deep (its sandbox frame holds the page's frame).
     var fillsWindow = false;
-    try { fillsWindow = window.parent === window.top; } catch (e) {}
+    try { fillsWindow = window.parent !== window.top && window.parent.parent === window.top; } catch (e) {}
     if (!fillsWindow) return;
     Array.prototype.forEach.call(document.querySelectorAll('a[href]'), function(a){ a.target = '_top'; });
   })();
