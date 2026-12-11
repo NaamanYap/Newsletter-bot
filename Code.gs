@@ -1599,6 +1599,19 @@ function sendFailureAlert_(err) {
 
 // ── HTML TEMPLATES ───────────────────────────────────────────
 
+// Apps Script shows each page in a frame inside its own page. A link followed inside that frame loads Google's
+// whole page again within the first, which fails in a browser signed in to Google. Where Google's page fills the
+// window (a browser tab, Telegram's phone app), links replace it instead. Inside another frame (Telegram Desktop
+// and Web) they stay in the frame, since replacing the whole window there would leave Telegram.
+const FULL_PAGE_LINKS_SCRIPT = `<script>
+  (function(){
+    var fillsWindow = false;
+    try { fillsWindow = window.parent === window.top; } catch (e) {}
+    if (!fillsWindow) return;
+    Array.prototype.forEach.call(document.querySelectorAll('a[href]'), function(a){ a.target = '_top'; });
+  })();
+</script>`;
+
 const ARCHIVE_TEMPLATE = `<!DOCTYPE html>
 <html>
 <head>
@@ -1639,6 +1652,7 @@ const ARCHIVE_TEMPLATE = `<!DOCTYPE html>
   <div class="sub">Every saved briefing, newest first</div>
   %%ROWS%%
 </div>
+${FULL_PAGE_LINKS_SCRIPT}
 </body>
 </html>`;
 
@@ -2297,5 +2311,6 @@ const WIRE_ROOM_TEMPLATE = `<!DOCTYPE html>
   renderFeed();
   loadImages();
 </script>
+${FULL_PAGE_LINKS_SCRIPT}
 </body>
 </html>`;
