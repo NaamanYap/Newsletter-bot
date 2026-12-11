@@ -544,26 +544,56 @@ function getOrCreateImageFolder_() {
   return folder;
 }
 
-// The page can't load private Drive files by URL, so each Drive copy is inlined as a data: URL.
-function inlineSavedImages_(sections) {
-  return sections.map(function(s) {
-    return Object.assign({}, s, {
-      articles: (s.articles || []).map(function(a) {
-        if (!a.image) return a;
-        return Object.assign({}, a, { image: { src: savedImageSrc_(a.image), alt: a.image.alt || '' } });
-      }),
+// The page can't load private Drive files by URL, so Drive copies reach it as data: URLs. They are sent
+// after the page has drawn (wireRoomImages), so megabytes of images don't hold up the text.
+function savedImageIds_(sections) {
+  const ids = [];
+  sections.forEach(function(s) {
+    (s.articles || []).forEach(function(a) {
+      if (a.image && a.image.fileId && ids.indexOf(a.image.fileId) === -1) ids.push(a.image.fileId);
     });
   });
+  return ids;
 }
 
-function savedImageSrc_(image) {
-  if (!image.fileId) return image.src;
+// Called by the page once it has drawn. Takes a digest's id rather than image ids, so a visitor only ever
+// gets the images a saved digest uses.
+function wireRoomImages(recordId) {
+  const record = loadDigestRecord_(recordId ? String(recordId) : '');
+  return fetchDriveImages_(savedImageIds_((record.digest || {}).sections || []));
+}
+
+// Reads the files in parallel through the Drive API; reading them one by one with DriveApp took a
+// second or so each. A file the API doesn't return is retried with DriveApp. Returns { fileId: data URL }.
+function fetchDriveImages_(fileIds) {
+  if (!fileIds.length) return {};
+  const token = ScriptApp.getOAuthToken();
+  let responses = [];
   try {
-    const blob = DriveApp.getFileById(image.fileId).getBlob();
-    return 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
-  } catch (e) {
-    return image.src; // Drive copy was deleted — fall back to Bloomberg's link
+    responses = UrlFetchApp.fetchAll(fileIds.map(function(id) {
+      return {
+        url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?alt=media',
+        headers: { Authorization: 'Bearer ' + token },
+        muteHttpExceptions: true,
+      };
+    }));
+  } catch (err) {
+    Logger.log('⚠ Parallel image read failed, reading one by one: ' + err.message);
   }
+
+  const out = {};
+  fileIds.forEach(function(id, i) {
+    let bytes = null;
+    const res = responses[i];
+    if (res && res.getResponseCode() === 200) {
+      bytes = res.getContent();
+    } else {
+      try { bytes = DriveApp.getFileById(id).getBlob().getBytes(); } catch (e) { /* deleted: the page uses Bloomberg's link */ }
+    }
+    const type = bytes ? sniffImageType_(bytes) : '';
+    if (type) out[id] = 'data:' + type + ';base64,' + Utilities.base64Encode(bytes);
+  });
+  return out;
 }
 
 // Run from the editor to see which images would be offered to Gemini from the current lookback window.
@@ -899,18 +929,45 @@ function saveDigestRecord_(digest, dateLabel, edition) {
     generatedAt: new Date().toISOString(),
   };
 
-  const file = folder.createFile(fileName, JSON.stringify(record), MimeType.PLAIN_TEXT);
+  const text = JSON.stringify(record);
+  const file = folder.createFile(fileName, text, MimeType.PLAIN_TEXT);
   PropertiesService.getScriptProperties().setProperty('LATEST_FILE_ID', file.getId());
+  cacheDigestText_(file.getId(), text); // so the first open from Telegram doesn't wait on Drive
   return file;
 }
 
 function loadDigestRecord_(fileId) {
-  const id = fileId || PropertiesService.getScriptProperties().getProperty('LATEST_FILE_ID');
+  const latestId = PropertiesService.getScriptProperties().getProperty('LATEST_FILE_ID');
+  const id = fileId || latestId;
   if (!id) throw new Error('No digest has been generated yet. Run generateBloombergBrief first.');
-  const file = DriveApp.getFileById(id);
-  const record = JSON.parse(file.getBlob().getDataAsString());
+
+  let text = null;
+  try { text = CacheService.getScriptCache().get('digest_' + id); } catch (e) { /* cache unavailable: read Drive */ }
+  if (!text) {
+    const file = DriveApp.getFileById(id);
+    // The id in a page link comes from whoever opened it, so only a file in the archive folder counts as a digest.
+    if (id !== latestId && !isInArchiveFolder_(file)) throw new Error('That digest could not be found.');
+    text = file.getBlob().getDataAsString();
+    cacheDigestText_(id, text);
+  }
+  const record = JSON.parse(text);
   record.fileId = id;
   return record;
+}
+
+// Saved digests never change, so a copy in the cache (up to 6 hours, values up to 100 KB) can stand in for Drive.
+function cacheDigestText_(id, text) {
+  try { CacheService.getScriptCache().put('digest_' + id, text, 21600); } catch (e) { /* too large: Drive it is */ }
+}
+
+function isInArchiveFolder_(file) {
+  const archiveId = PropertiesService.getScriptProperties().getProperty('ARCHIVE_FOLDER_ID') ||
+    getOrCreateArchiveFolder_().getId();
+  const parents = file.getParents();
+  while (parents.hasNext()) {
+    if (parents.next().getId() === archiveId) return true;
+  }
+  return false;
 }
 
 function getWebAppUrl_() {
@@ -968,7 +1025,7 @@ function renderDigestHtml_(record, refreshKey) {
 function pageData_(record, fresh) {
   const digest = record.digest || {};
   return {
-    sections:     inlineSavedImages_(digest.sections || []),
+    sections:     digest.sections || [], // Drive copies arrive afterwards, from wireRoomImages
     quickHits:    digest.quickHits || [],
     dateLabel:    record.dateLabel || '',
     edition:      record.edition || '',
@@ -1667,6 +1724,7 @@ const WIRE_ROOM_TEMPLATE = `<!DOCTYPE html>
   .fig{font-weight:600;color:var(--ink);}
   .art-fig{margin:10px 0 12px;background:var(--panel);overflow:hidden;}
   .art-fig img{display:block;width:100%;height:auto;max-height:420px;object-fit:contain;}
+  .art-fig.pending{display:none;}
   .focus-card .art-fig{margin:0 0 22px;}
   .focus-card .art-fig img{max-height:60vh;}
 
@@ -1806,11 +1864,53 @@ const WIRE_ROOM_TEMPLATE = `<!DOCTYPE html>
   var FIGURE_ONE = new RegExp(FIGURE_RE.source);
   function fig(html){ return html.replace(FIGURE_RE, '$1<span class="fig">$2</span>'); }
 
-  // Chart or photo from the newsletter: the Drive copy inlined as a data: URL, or Bloomberg's link if there's no copy.
+  // Drive copies of the images, fetched once the page has drawn: { fileId: data URL }.
+  var IMAGES = {};
+  var imagesPending = false;
+
+  // Chart or photo from the newsletter: its Drive copy, or Bloomberg's link if there's no copy.
+  // A Drive copy still on its way gets a hidden frame that fillImages() completes.
   function articleImage(img){
-    var src = String((img && img.src) || '');
+    if (!img) return '';
+    if (img.fileId && imagesPending){
+      return '<figure class="art-fig pending" data-file="' + esc(img.fileId) + '" data-alt="' + esc(img.alt || '') +
+        '" data-fallback="' + esc(img.src || '') + '"></figure>';
+    }
+    return imageFigure((img.fileId && IMAGES[img.fileId]) || img.src, img.alt);
+  }
+
+  function imageFigure(src, alt){
+    src = String(src || '');
     if (src.indexOf('https://') !== 0 && src.indexOf('data:image/') !== 0) return '';
-    return '<figure class="art-fig"><img src="' + esc(img.src) + '" alt="' + esc(img.alt || '') + '" loading="lazy" referrerpolicy="no-referrer"></figure>';
+    return '<figure class="art-fig"><img src="' + esc(src) + '" alt="' + esc(alt || '') + '" loading="lazy" referrerpolicy="no-referrer"></figure>';
+  }
+
+  function fillImages(){
+    Array.prototype.forEach.call(document.querySelectorAll('.art-fig.pending'), function(figure){
+      var holder = document.createElement('div');
+      holder.innerHTML = imageFigure(IMAGES[figure.dataset.file] || figure.dataset.fallback, figure.dataset.alt);
+      hideBrokenImages(holder);
+      if (holder.firstChild) figure.replaceWith(holder.firstChild);
+      else figure.remove();
+    });
+  }
+
+  function hasDriveImages(){
+    return allArticles().some(function(a){ return a.image && a.image.fileId; });
+  }
+
+  // The text shows first; the images (often several MB) follow in a second request.
+  function loadImages(){
+    if (!imagesPending) return;
+    var requested = DIGEST.fileId;
+    function done(map){
+      if (DIGEST.fileId !== requested) return; // a refresh replaced the digest meanwhile
+      IMAGES = map || {};
+      imagesPending = false;
+      fillImages();
+    }
+    if (!(window.google && google.script && google.script.run)){ done({}); return; }
+    google.script.run.withSuccessHandler(done).withFailureHandler(function(){ done({}); }).wireRoomImages(requested);
   }
 
   // Bloomberg links without a Drive copy can expire; drop the empty frame rather than show a broken image.
@@ -2115,6 +2215,8 @@ const WIRE_ROOM_TEMPLATE = `<!DOCTYPE html>
     loadRead();
     currentFilter = 'ALL';
     focusIdx = 0;
+    IMAGES = {};
+    imagesPending = hasDriveImages();
     document.getElementById('editionLabel').textContent = data.edition + ' edition';
     document.getElementById('dateLabel').textContent = data.dateLabel;
     document.getElementById('updatedLabel').textContent = data.updatedLabel;
@@ -2122,6 +2224,7 @@ const WIRE_ROOM_TEMPLATE = `<!DOCTYPE html>
     renderBrief();
     renderSectionNav();
     renderFeed();
+    loadImages();
   }
 
   function setRefreshStatus(text, isError){
@@ -2166,9 +2269,11 @@ const WIRE_ROOM_TEMPLATE = `<!DOCTYPE html>
     refreshBtn.addEventListener('click', refreshDigest);
   }
 
+  imagesPending = hasDriveImages();
   renderBrief();
   renderSectionNav();
   renderFeed();
+  loadImages();
 </script>
 </body>
 </html>`;
