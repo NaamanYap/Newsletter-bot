@@ -1,9 +1,18 @@
 const CONFIG = {
   GEMINI_MODEL:    'gemini-3.5-flash',
   GEMINI_FALLBACK_MODEL: 'gemini-3.5-flash-lite', // retries alternate with the main model while Gemini is busy
-  TRIGGER_HOUR:    8,
+  TRIGGER_HOUR:    8,   // morning run, near 08:30
+  // Evening run, near 21:15. Bloomberg's Morning Briefing Americas lands about 19:40–20:20 Singapore time on US winter
+  // time (an hour earlier in US summer), so a run at 19:30 pushed it into the next morning's brief.
+  EVENING_TRIGGER_HOUR:   21,
+  EVENING_TRIGGER_MINUTE: 15,
   LOOKBACK_HOURS:  12,  // how far back a Refresh or manual run reads; scheduled briefs read from the previous scheduled run
-  MAX_LOOKBACK_HOURS: 24, // a scheduled brief never reads further back than this, e.g. after a missed run
+  // A scheduled brief never reads further back than this, a little over the longest gap between the two runs. After a
+  // run that failed even on retry, the next brief picks up only the last part of the missed window (at 24 hours a
+  // morning after a failed evening carried all four regional briefings).
+  MAX_LOOKBACK_HOURS: 14,
+  // A scheduled run that hasn't finished after this many minutes (Apps Script stops every run at 6) is run once more.
+  RETRY_AFTER_MINUTES: 10,
   MAX_EMAILS:      30,  // newest threads per Gmail search; high enough that a busy day doesn't push newsletters out
   MAX_BODY_CHARS:  12500,
   NOTIFY_EMAIL:    'naamanyap@gmail.com',
@@ -19,7 +28,9 @@ const CONFIG = {
   IMAGE_CONTEXT_CHARS: 240,      // text kept either side of an image, as a hint alongside the image itself
   MIN_IMAGE_BYTES:     2000,     // smaller downloads are tracking pixels or spacers, whatever their URL
   MAX_IMAGE_BYTES:     1500000,  // larger images are skipped, to keep the page quick to load
-  MAX_GEMINI_IMAGE_BYTES: 12000000, // total image bytes sent to Gemini; its request limit is 20 MB
+  // Total image bytes sent to Gemini (its request limit is 20 MB). Kept well under it: a busy Gemini took over five
+  // minutes to answer an 11.7 MB request.
+  MAX_GEMINI_IMAGE_BYTES: 8000000,
   // Questions sent to the bot in Telegram are answered from the saved digests.
   CHAT_HISTORY_DAYS:   7,        // how far back in the archive the bot looks
   CHAT_FULL_HOURS:     24,       // digests this recent are given to Gemini in full; older ones as headlines
@@ -38,23 +49,66 @@ const CONFIG = {
   ],
   MAX_FEED_ITEMS:      8,        // newest items kept per RSS feed
   MAX_FEED_CHARS:      60000,    // total text from feeds given to Gemini
-  // If Gemini's digest isn't valid JSON, it is asked once more on the lighter model, but only when the run
-  // is younger than this; Apps Script stops every run at 6 minutes.
-  JSON_RETRY_MAX_ELAPSED_SECONDS: 240,
+  // Apps Script stops every run at 6 minutes, and a Gemini request can't be cut short once sent, so no new request
+  // starts once the run is this old: a run that can't finish ends with an error and an alert instead of being killed.
+  // This also covers asking again after a digest that isn't valid JSON.
+  GEMINI_LAST_ATTEMPT_SECONDS: 210,
+  // Copying matched images to Drive stops at this point in a run; the rest keep their Bloomberg links.
+  IMAGE_COPY_STOP_SECONDS: 320,
+  // Retries leave the images out, so the request is a fraction of the size, from the third attempt or once the run is
+  // this old. A digest without pictures beats no digest.
+  GEMINI_TEXT_ONLY_AFTER_SECONDS: 120,
 };
 
 // Apps Script runs the top-level code at the start of every execution, so this is when the current run began.
 const RUN_STARTED_MS_ = Date.now();
 // The model that answered the last Gemini request, saved with each digest so a thin one can be traced to its model.
 var LAST_GEMINI_MODEL_ = '';
+// Whether that answer came from a request sent without the images (see callGemini_).
+var LAST_GEMINI_TEXT_ONLY_ = false;
+// Set in a retry run: its Gemini request leaves the images out from the start, since the run being retried most
+// likely died waiting on the full request.
+var TEXT_ONLY_RUN_ = false;
 
 
 
+// The daily triggers call this.
 function generateBloombergBrief(e) {
+  runBrief_(e, false);
+}
+
+// The one-off trigger a scheduled run sets up for itself calls this if that run didn't finish (see runBrief_).
+function retryBloombergBrief(e) {
+  runBrief_(e, true);
+}
+
+function runBrief_(e, isRetry) {
   // Checked before the try, so a refused call doesn't send a failure alert.
   requireEditorOrTrigger_(e);
+  const fromTrigger = !!(e && e.triggerUid);
+  if (isRetry && fromTrigger) deleteTriggerById_(String(e.triggerUid)); // one-off: it has done its job by firing
+  if (isRetry) {
+    // If the run being retried did finish (its own removal of this trigger failed, say), there is nothing to do.
+    const props = PropertiesService.getScriptProperties();
+    const retryFor = Number(props.getProperty('RETRY_FOR_RUN'));
+    if (retryFor && Number(props.getProperty('LAST_SCHEDULED_RUN')) >= retryFor) {
+      Logger.log('The run being retried finished after all; nothing to do.');
+      return;
+    }
+    TEXT_ONLY_RUN_ = true;
+  }
+
+  // A run that hits the 6-minute limit is killed on the spot, with no chance to catch it, alert or retry. So a
+  // scheduled run first sets up its own retry for a few minutes later, and takes it down again once it has finished.
+  // A retry doesn't set up another one.
+  let retryTriggerId = '';
+  if (fromTrigger && !isRetry) {
+    warnIfPreviousRunMissed_();
+    retryTriggerId = scheduleRetry_();
+  }
+
   try {
-    Logger.log('▶ Bloomberg Brief generation started…');
+    Logger.log('▶ Bloomberg Brief generation started' + (isRetry ? ' (retry of a run that didn\'t finish)' : '') + '…');
 
     const hour = new Date().getHours(); // Get current hour
 
@@ -80,22 +134,59 @@ function generateBloombergBrief(e) {
     Logger.log('📤 Sending digest link to Telegram…');
     sendDigestNotification_(digest, dateLabel, hour, link);
     // Only trigger runs move the mark, so a test run from the editor doesn't take emails from the next brief.
-    if (e && e.triggerUid) {
+    if (fromTrigger) {
       PropertiesService.getScriptProperties().setProperty('LAST_SCHEDULED_RUN', String(RUN_STARTED_MS_));
     }
+    if (retryTriggerId) deleteTriggerById_(retryTriggerId);
     Logger.log('✅ Done! Digest saved and link sent to Telegram.');
 
   } catch (err) {
     Logger.log('❌ Error: ' + err.message);
-    sendFailureAlert_(err);
+    sendFailureAlert_(err, retryTriggerId
+      ? 'The brief will be tried once more in about ' + CONFIG.RETRY_AFTER_MINUTES + ' minutes.'
+      : '');
     throw err;
   }
 }
 
+// Sets up the one-off retry for a scheduled run; returns its trigger id, or '' if it couldn't.
+function scheduleRetry_() {
+  try {
+    PropertiesService.getScriptProperties().setProperty('RETRY_FOR_RUN', String(RUN_STARTED_MS_));
+    return ScriptApp.newTrigger('retryBloombergBrief')
+      .timeBased()
+      .after(CONFIG.RETRY_AFTER_MINUTES * 60 * 1000)
+      .create()
+      .getUniqueId();
+  } catch (err) {
+    Logger.log('⚠ Could not set up a retry: ' + err.message);
+    return '';
+  }
+}
+
+function deleteTriggerById_(uid) {
+  try {
+    ScriptApp.getProjectTriggers().forEach(function(t) {
+      if (t.getUniqueId() === uid) ScriptApp.deleteTrigger(t);
+    });
+  } catch (err) {
+    Logger.log('⚠ Could not remove trigger ' + uid + ': ' + err.message);
+  }
+}
+
+// A run killed at the time limit sends no alert, and nor does its retry if that is killed too. The next scheduled run
+// notices the gap: the last run that finished is older than the longest gap between two runs.
+function warnIfPreviousRunMissed_() {
+  const last = Number(PropertiesService.getScriptProperties().getProperty('LAST_SCHEDULED_RUN'));
+  if (!last || Date.now() - last < CONFIG.MAX_LOOKBACK_HOURS * 3600 * 1000) return;
+  sendFailureAlert_(new Error('The previous scheduled brief didn\'t finish: the last one that did started ' +
+    formatDate_(new Date(last), 'MMM d, HH:mm') + '. It was probably stopped at Apps Script\'s 6-minute limit; ' +
+    'see Executions in the Apps Script editor. This brief reads back ' + CONFIG.MAX_LOOKBACK_HOURS + ' hours.'), '');
+}
+
 // Where a scheduled brief starts reading: when the previous scheduled run started, so every email and feed item
-// lands in exactly one brief. A fixed window left a hole: the 13 hours from the evening run to the next morning run
-// were read only 12 hours back, so anything sent around 19:30–20:30 (lately Bloomberg's Americas morning
-// briefing) was never read. With no previous run on record it reads 13 hours, the longer gap between the two runs.
+// lands in exactly one brief. (Fixed 12-hour windows left a gap: the evening-to-morning stretch is longer.)
+// With no previous run on record it reads 13 hours, the longer gap between the two runs.
 function scheduledCutoff_() {
   const last = Number(PropertiesService.getScriptProperties().getProperty('LAST_SCHEDULED_RUN'));
   const earliest = Date.now() - CONFIG.MAX_LOOKBACK_HOURS * 3600 * 1000;
@@ -137,8 +228,8 @@ function buildDigest_(edition, cutoff) {
   // 2. Summarize with Gemini → structured digest JSON, then swap image ids for the real images and copy them to Drive
   Logger.log('🤖 Calling Gemini API…');
   const digest = saveImagesToDrive_(
-    attachImages_(summarizeWithGemini_(emailContent + feedContent, hasContent, dateLabel, images,
-      describeSources_(emails.list, feeds.list)), images), images);
+    attachImages_(fixBriefingSections_(summarizeWithGemini_(emailContent + feedContent, hasContent, dateLabel, images,
+      describeSources_(emails.list, feeds.list)), emails.briefings, emails.checkBriefings), images), images);
   const storyCount = (digest.sections || []).reduce(function(n, s) { return n + (s.articles || []).length; }, 0);
   Logger.log('✓ Digest generated by ' + LAST_GEMINI_MODEL_ + ': ' + (digest.sections || []).length + ' sections, ' +
     storyCount + ' stories, from ' + emails.list.length + ' emails and ' + feeds.list.length + ' feeds');
@@ -146,7 +237,7 @@ function buildDigest_(edition, cutoff) {
 
   // 3. Save the digest so it can be read as a webpage
   Logger.log('💾 Saving digest to Drive…');
-  const file = saveDigestRecord_(digest, dateLabel, edition);
+  const file = saveDigestRecord_(digest, dateLabel, edition, { readFrom: cutoff.toISOString(), emails: emails.sources });
 
   return { digest: digest, dateLabel: dateLabel, file: file };
 }
@@ -167,6 +258,9 @@ function fetchBloombergEmails_(cutoff) {
   const seenSrcs = {};
   const images   = [];
   const list     = [];   // one line per email, so Gemini can check that every newsletter made it into the digest
+  const sources  = [];   // saved with the digest, so what went into it can be checked later
+  const briefings = [];  // section titles of the regional briefings in this batch (see briefingTitle_)
+  let unnamed    = 0;    // emails that look like a newsletter but whose name couldn't be read
   let combined   = '';
 
   queries.forEach(function(q) {
@@ -179,9 +273,20 @@ function fetchBloombergEmails_(cutoff) {
         // Gmail can group daily newsletters with the same subject into one thread; skip its older editions.
         if (msg.getDate() < cutoff) return;
         const subject = msg.getSubject();
-        const body    = msg.getPlainBody().substring(0, CONFIG.MAX_BODY_CHARS);
-        combined += '\n\n=== EMAIL ===\nFrom: ' + msg.getFrom() + '\nSubject: ' + subject + '\n\n' + body + '\n';
-        list.push('From: ' + msg.getFrom() + ' | Subject: ' + subject);
+        const plain   = msg.getPlainBody();
+        const body    = plain.substring(0, CONFIG.MAX_BODY_CHARS);
+        // Every Bloomberg newsletter comes from "Bloomberg" with a headline for a subject; only its footer names it,
+        // and the footer is usually past MAX_BODY_CHARS. Without it Gemini guessed, and mislabelled briefings.
+        const newsletter = newsletterName_(plain);
+        const briefing   = briefingTitle_(newsletter);
+        if (!newsletter && /subscribed\s+to/i.test(plain)) unnamed++;
+        if (briefing && briefings.indexOf(briefing) < 0) briefings.push(briefing);
+        combined += '\n\n=== EMAIL ===\nFrom: ' + msg.getFrom() + '\nSubject: ' + subject +
+          (newsletter ? '\nNewsletter: ' + newsletter : '') +
+          (briefing ? '\nSection title: ' + briefing : '') + '\n\n' + body + '\n';
+        list.push((newsletter ? 'Newsletter: ' + newsletter + ' | ' : '') + 'From: ' + msg.getFrom() +
+          ' | Subject: ' + subject + (briefing ? ' → section "' + briefing + '"' : ''));
+        sources.push({ newsletter: newsletter, from: msg.getFrom(), subject: subject, date: msg.getDate().toISOString() });
 
         extractNewsletterImages_(msg.getBody(), subject).forEach(function(img) {
           if (seenSrcs[img.src] || images.length >= CONFIG.MAX_IMAGES) return;
@@ -193,7 +298,119 @@ function fetchBloombergEmails_(cutoff) {
     });
   });
 
-  return { text: combined, images: images, list: list };
+  // The briefing sections are checked only when every newsletter's name was read (see fixBriefingSections_).
+  return { text: combined, images: images, list: list, sources: sources, briefings: briefings,
+    checkBriefings: sources.length > 0 && unnamed === 0 };
+}
+
+// The newsletter's name, from the footer every Bloomberg newsletter ends with:
+// "You received this message because you are subscribed to Bloomberg’s Morning Briefing Americas newsletter."
+// Whitespace is collapsed first: a plain-text body may wrap that sentence over two lines.
+function newsletterName_(plainBody) {
+  const m = String(plainBody || '').replace(/\s+/g, ' ')
+    .match(/subscribed to Bloomberg(?:['’ʼ`]s)? (.{2,80}?) newsletter/i);
+  return m ? m[1].trim() : '';
+}
+
+// "Morning Briefing Americas" → "MORNING BRIEFING — AMERICAS"; '' for any other newsletter.
+function briefingTitle_(newsletter) {
+  return parseBriefingTitle_(newsletter);
+}
+
+// "🌅 Morning Briefing - Asia" → "MORNING BRIEFING — ASIA"; '' if it isn't a briefing title. Email footers and
+// Gemini's section titles both go through this, so the two always compare equal.
+function parseBriefingTitle_(title) {
+  const m = String(title || '').toUpperCase().match(/(MORNING|EVENING)\s+BRIEFING\W*\s*([A-Z][A-Z ]*[A-Z])/);
+  return m ? m[1] + ' BRIEFING — ' + m[2] : '';
+}
+
+// Gemini titles the briefing sections; this makes the titles agree with the briefing emails actually in the batch.
+// - A real briefing's first section keeps its place, under the canonical title.
+// - If exactly one briefing in the batch has no section, the largest stray briefing-titled section is that briefing
+//   under the wrong name, and is renamed.
+// - Any other stray, or a second section for the same briefing, keeps only the stories found nowhere else; those go
+//   into the first section of that briefing, or into one "MORE FROM BLOOMBERG" section. No unique story is dropped.
+// Skipped when some newsletter's name couldn't be read (say Bloomberg changes its footer): nothing to check against.
+function fixBriefingSections_(digest, briefings, check) {
+  if (!digest || !digest.sections) return digest;
+  // The format example's byline is a placeholder; Gemini sometimes copies it.
+  digest.sections.forEach(function(s) { if (/^\s*</.test(s.byline || '')) s.byline = ''; });
+  if (!check) return digest;
+
+  const sections = digest.sections;
+  const first = {};      // briefing title → its first section
+  sections.forEach(function(s) {
+    const t = parseBriefingTitle_(s.title);
+    if (t && briefings.indexOf(t) >= 0 && !first[t]) first[t] = s;
+  });
+  const strays = sections.filter(function(s) {
+    const t = parseBriefingTitle_(s.title);
+    return t && first[t] !== s;
+  });
+  const missing = briefings.filter(function(t) { return !first[t]; });
+  let rename = null;
+  if (missing.length === 1) {
+    strays.forEach(function(s) {
+      if (!first[parseBriefingTitle_(s.title)] &&
+          (!rename || (s.articles || []).length > (rename.articles || []).length)) rename = s;
+    });
+  }
+
+  const out = [];
+  let more = null;
+  sections.forEach(function(s) {
+    const t = parseBriefingTitle_(s.title);
+    if (!t) { out.push(s); return; }
+    if (first[t] === s || s === rename) {
+      if (s === rename) Logger.log('↪ Retitled "' + s.title + '" as "' + missing[0] + '", the one briefing in this batch without a section');
+      s.title = s === rename ? missing[0] : t;
+      s.emoji = /^MORNING/.test(s.title) ? '🌅' : '🌙';
+      out.push(s);
+    }
+  });
+  // Strays go last, so they are compared with every section that stays.
+  strays.forEach(function(s) {
+    if (s === rename) return;
+    const keep = (s.articles || []).filter(function(a) { return !isRepeatStory_(a, out); });
+    Logger.log('✂ "' + s.title + '" is no briefing in this batch: kept ' + keep.length + ' of ' +
+      (s.articles || []).length + ' stories (the rest repeat others)');
+    if (!keep.length) return;
+    const home = first[parseBriefingTitle_(s.title)];
+    if (home) { home.articles = (home.articles || []).concat(keep); return; }
+    if (!more) {
+      more = { emoji: '📬', title: 'MORE FROM BLOOMBERG', byline: '', articles: [] };
+      out.push(more);
+    }
+    more.articles = more.articles.concat(keep);
+  });
+  digest.sections = out;
+  return digest;
+}
+
+const STOPWORDS_ = ('the and for with from that this into over after amid about than have has had its are was were ' +
+  'will would could should their they them his her not but who what when where which while more most new says said ' +
+  'say also been being just year years week day days').split(' ');
+
+// Content words of a story's headline and quick hit: lower case, four letters or more (or any number), no stopwords.
+function storyWords_(a) {
+  const words = String((a.headline || '') + ' ' + (a.quickHit || '')).toLowerCase().match(/[a-z]{4,}|\d[\d.,%$]*/g) || [];
+  return words.filter(function(w) { return STOPWORDS_.indexOf(w) < 0; });
+}
+
+// Whether a story is already told in one of these sections: most of its content words, and at least four of them,
+// appear in a single story there.
+function isRepeatStory_(article, sections) {
+  const mine = storyWords_(article);
+  if (mine.length < 4) return false;
+  return sections.some(function(sec) {
+    return (sec.articles || []).some(function(b) {
+      if (b === article) return false;
+      const set = {};
+      storyWords_(b).forEach(function(w) { set[w] = true; });
+      const shared = mine.filter(function(w) { return set[w]; }).length;
+      return shared >= 4 && shared / mine.length >= 0.6;
+    });
+  });
 }
 
 // ── NEWS FEEDS ───────────────────────────────────────────────────
@@ -531,7 +748,10 @@ function saveImagesToDrive_(digest, images) {
   const stamp  = formatDate_(new Date(), 'yyyy-MM-dd_HHmm');
   let saved = 0;
 
+  let skipped = 0;
   articles.forEach(function(a, i) {
+    // Each copy takes a moment; near the 6-minute limit the rest keep their Bloomberg links instead.
+    if ((Date.now() - RUN_STARTED_MS_) / 1000 > CONFIG.IMAGE_COPY_STOP_SECONDS) { skipped++; return; }
     try {
       const blob = blobs[a.image.src];
       if (!blob) return;
@@ -544,7 +764,8 @@ function saveImagesToDrive_(digest, images) {
     }
   });
 
-  Logger.log('💾 ' + saved + ' of ' + articles.length + ' images copied to Drive');
+  Logger.log('💾 ' + saved + ' of ' + articles.length + ' images copied to Drive' +
+    (skipped ? ' (' + skipped + ' skipped to finish in time)' : ''));
   return digest;
 }
 
@@ -657,7 +878,7 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images, source
     '    {\n' +
     '      "emoji": "📈",\n' +
     '      "title": "MARKETS",\n' +
-    '      "byline": "Sara Marley",\n' +
+    '      "byline": "<the journalist\'s name from that email\'s sign-off, or empty>",\n' +
     '      "date": "Monday, May 12, 2026",\n' +
     '      "articles": [\n' +
     '        { "headline": "Headline Title Case With Core Metric", "body": "A granular, highly detailed 7-10 sentence briefing including precise numbers, targets, names, macro economic context, and regulatory consequences.", "quickHit": "China PPI rose 2.8% YoY — fastest since July 2022 — signalling deflation exit" },\n' +
@@ -683,12 +904,13 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images, source
     '  🌍  WEEKEND\n' +
     '  🍸  PURSUITS\n' +
     '  🌐  REGIONAL EDITIONS              (Singapore, Brussels, Chinese- and Japanese-language editions etc.; write in English)\n' +
-    'Use each email\'s From name and subject to tell which newsletter it is (e.g. "Bloomberg Businessweek", "Bloomberg Opinion", "Bloomberg Green"). ' +
+    'Use each email\'s Newsletter line (or, if it has none, its From name and subject) to tell which newsletter it is (e.g. "Businessweek", "Opinion Today", "Green"). ' +
     'Every newsletter must appear somewhere: if one fits none of the sections above, add a section titled after that newsletter rather than dropping it. ' +
     'The NEWSLETTERS IN THIS BATCH list at the end names every email; check each one off before you finish.\n' +
-    'MORNING vs EVENING: a briefing section\'s title takes "MORNING" or "EVENING" from that email\'s own From name or subject, never from the time of day or from the list above. ' +
-    'An "Evening Briefing" email is always titled EVENING BRIEFING (emoji 🌙), a "Morning Briefing" email MORNING BRIEFING (emoji 🌅). ' +
-    'Only use a briefing title when an email with that name is in the batch; if both a morning and an evening briefing for the same region are present, give each its own section.\n' +
+    'Each email\'s header names its Newsletter (taken from the email\'s footer). A regional briefing email also has a "Section title" line: ' +
+    'give that email its own section with exactly that title (🌅 for MORNING, 🌙 for EVENING). ' +
+    'Never title a section MORNING BRIEFING or EVENING BRIEFING unless an email in this batch has that Section title, never split one briefing email into two sections, ' +
+    'and never use a briefing title for any other newsletter.\n' +
     'After the emails may come NEWS FEED blocks from the RSS feeds of other outlets. Give EVERY feed in the NEWS FEEDS IN THIS BATCH list its own section after the Bloomberg ones, ' +
     'titled with its name in capitals and the emoji 📰 (e.g. "📰 BBC NEWS", "📰 FINANCIAL TIMES"). Never merge two feeds into one section or fold a feed into a Bloomberg section. ' +
     'Feed items are often only a headline and a line or two: write article bodies only from what is given, shorter if needed, and never pad with outside knowledge. ' +
@@ -702,8 +924,11 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images, source
     '- headlines: punchy Bloomberg-style title case; include key movements, ticker signs, or figures.\n' +
     '- quickHit: EVERY article must have one — a single sharp, highly specific sentence summing up that article. It must explicitly contain numbers, percentages, or concrete event transformations from that article.\n' +
     '- Do NOT fabricate or hallucinate numbers or events not present in the source emails.\n' +
-    '- Preserve all significant stories — this is a comprehensive structural reference document.\n\n' +
-    'IMAGES:\n' +
+    '- Preserve all significant stories — this is a comprehensive structural reference document.';
+
+  // Sent only with the images: a text-only retry (see callGemini_) leaves them out.
+  var imageRules =
+    '\n\nIMAGES:\n' +
     '- After the emails come the images found in them and in the news feeds. Each one is labelled with its id (e.g. "Image img3:") and also listed under IMAGES with where it came from, its alt text and the text around it. For a feed image, "text before" is the headline of the feed item it belongs to.\n' +
     '- Look at each image itself: read a chart\'s title, labels and source, and recognise who or what a photo shows. Alt text and surrounding text are only hints; text next to an image often belongs to a neighbouring story.\n' +
     '- Give as many articles an image as you reasonably can. Add "image": "<id>" when the image shows that article\'s subject: a chart of the same data, or a photo of the same people, place, company or event. A feed image fits any article covering that feed item\'s story. A closely related photo (the company\'s offices, the minister behind a policy) is fine; an image clearly about a different story is not.\n' +
@@ -716,40 +941,57 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images, source
   var userMsg = hasEmails
     ? 'Today is ' + formatDate_(new Date(), 'EEEE, MMMM d, yyyy') +
       '. Summarize these Bloomberg emails and news feeds into the ultra-detailed digest JSON:\n\n' +
-      emailContent + '\n' + (sourceList || '') + imageList
+      emailContent + '\n' + (sourceList || '')
     : 'No Bloomberg emails found for ' + dateLabel + '. Return an empty digest JSON structure with an empty sections array.';
 
-  var parts = [{ text: systemPrompt + "\n\nUser Input Data:\n" + userMsg }];
-  // Each image goes after a label with its id, so Gemini can tie what it sees to the IMAGES list.
-  if (imageList) {
-    images.forEach(function(img) {
-      parts.push({ text: 'Image ' + img.id + ':' });
-      parts.push({ inlineData: { mimeType: img.blob.getContentType(), data: Utilities.base64Encode(img.blob.getBytes()) } });
-    });
-  }
-
-  var payload = {
-    contents: [{ parts: parts }],
-    generationConfig: {
-      responseMimeType: "application/json",
-      // A schema makes Gemini's decoder produce well-formed JSON, so quotes inside stories get escaped.
-      responseSchema: DIGEST_SCHEMA_,
-      temperature: 0.1
+  function makePayload(withImages) {
+    var parts = [{ text: systemPrompt + (withImages ? imageRules : '') + "\n\nUser Input Data:\n" + userMsg +
+      (withImages ? imageList : '') }];
+    // Each image goes after a label with its id, so Gemini can tie what it sees to the IMAGES list.
+    if (withImages) {
+      images.forEach(function(img) {
+        parts.push({ text: 'Image ' + img.id + ':' });
+        parts.push({ inlineData: { mimeType: img.blob.getContentType(), data: Utilities.base64Encode(img.blob.getBytes()) } });
+      });
     }
-  };
+    return {
+      contents: [{ parts: parts }],
+      generationConfig: {
+        responseMimeType: "application/json",
+        // A schema makes Gemini's decoder produce well-formed JSON, so quotes inside stories get escaped.
+        responseSchema: DIGEST_SCHEMA_,
+        temperature: 0.1
+      }
+    };
+  }
+  var textOnlyPayload = imageList ? makePayload(false) : null;
+  var payload = TEXT_ONLY_RUN_ && textOnlyPayload ? textOnlyPayload : makePayload(!!imageList);
+  if (payload === textOnlyPayload) Logger.log('↳ Retry run: asking Gemini without images.');
 
   // Now and then Gemini returns a digest that isn't valid JSON (an unescaped quote in a headline, say).
   // Asking again usually fixes it, so try once more on the faster model if there's time left.
-  var reply = callGemini_(payload, 8);
+  var digest;
+  var reply = callGemini_(payload, 8, null, textOnlyPayload);
   try {
-    return parseGeminiJson_(reply);
+    digest = parseGeminiJson_(reply);
   } catch (err) {
     var elapsedSeconds = Math.round((Date.now() - RUN_STARTED_MS_) / 1000);
-    if (!CONFIG.GEMINI_FALLBACK_MODEL || elapsedSeconds > CONFIG.JSON_RETRY_MAX_ELAPSED_SECONDS) throw err;
+    if (!CONFIG.GEMINI_FALLBACK_MODEL || elapsedSeconds > CONFIG.GEMINI_LAST_ATTEMPT_SECONDS) throw err;
     Logger.log('⚠️ Gemini returned invalid JSON (' + err.message + ') after ' + elapsedSeconds +
       's. Asking ' + CONFIG.GEMINI_FALLBACK_MODEL + ' once more…');
-    return parseGeminiJson_(callGemini_(payload, 0, [CONFIG.GEMINI_FALLBACK_MODEL]));
+    // Without the images if the run is already well along, so the second answer comes back in time.
+    var late = elapsedSeconds > CONFIG.GEMINI_TEXT_ONLY_AFTER_SECONDS && !!textOnlyPayload;
+    digest = parseGeminiJson_(callGemini_(late ? textOnlyPayload : payload, 0, [CONFIG.GEMINI_FALLBACK_MODEL]));
+    LAST_GEMINI_TEXT_ONLY_ = late;
   }
+  if (payload === textOnlyPayload) LAST_GEMINI_TEXT_ONLY_ = true;
+  // Gemini saw no images, so any image id in its answer is a guess (the format example shows one).
+  if (LAST_GEMINI_TEXT_ONLY_) {
+    (digest.sections || []).forEach(function(s) {
+      (s.articles || []).forEach(function(a) { delete a.image; });
+    });
+  }
+  return digest;
 }
 
 // The shape of the digest Gemini returns (see the prompt in summarizeWithGemini_).
@@ -845,7 +1087,8 @@ function endsJsonString_(text, from) {
 
 // Sends a generateContent request and returns the reply text, retrying while Gemini is busy.
 // models overrides which models are tried (alternating); by default the main model, then the lighter one.
-function callGemini_(payload, maxRetries, models) {
+// textOnlyPayload, if given, is the same request without the images, sent on later attempts (see CONFIG).
+function callGemini_(payload, maxRetries, models, textOnlyPayload) {
   const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   if (!apiKey) throw new Error('GEMINI_API_KEY not set in Script Properties.');
 
@@ -860,15 +1103,36 @@ function callGemini_(payload, maxRetries, models) {
   var maxDelay = 20000;
   var response, status, errorText;
 
+  // A request can't be cut short once sent, and a busy Gemini can take minutes to answer, so the run's age decides
+  // whether another one starts. Past the limit the run ends with an error (and an alert) rather than being killed.
+  function elapsedSeconds() { return (Date.now() - RUN_STARTED_MS_) / 1000; }
+  function outOfTime(attempts) {
+    return new Error('Gemini kept failing (last: HTTP ' + status + (errorText ? ', ' + errorText.substring(0, 150) : '') +
+      ') after ' + attempts + ' attempt(s) and ' + Math.round(elapsedSeconds()) + 's; stopped before Apps Script\'s ' +
+      '6-minute limit.');
+  }
+  var saidTextOnly = false;
+
   for (var attempt = 0; attempt <= maxRetries; attempt++) {
+    if (elapsedSeconds() > CONFIG.GEMINI_LAST_ATTEMPT_SECONDS) {
+      if (attempt === 0) throw new Error('No time left to ask Gemini (' + Math.round(elapsedSeconds()) + 's into the run).');
+      throw outOfTime(attempt);
+    }
     // Attempt 0 uses the main model, attempt 1 the lighter one, and so on alternating.
     var model = models[attempt % models.length];
+    // Retries drop the images: the request is far smaller, so it is quicker and likelier to get through.
+    var textOnly = !!textOnlyPayload &&
+      (attempt >= 2 || (attempt > 0 && elapsedSeconds() > CONFIG.GEMINI_TEXT_ONLY_AFTER_SECONDS));
+    if (textOnly && !saidTextOnly) {
+      Logger.log('↳ Retrying without images, to finish in time.');
+      saidTextOnly = true;
+    }
     var apiEndpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + apiKey;
     try {
       response = UrlFetchApp.fetch(apiEndpoint, {
         method:      'POST',
         contentType: 'application/json',
-        payload:     JSON.stringify(payload),
+        payload:     JSON.stringify(textOnly ? textOnlyPayload : payload),
         muteHttpExceptions: true,
       });
       status = response.getResponseCode();
@@ -890,13 +1154,16 @@ function callGemini_(payload, maxRetries, models) {
 
     if (status === 200) {
       LAST_GEMINI_MODEL_ = model;
+      LAST_GEMINI_TEXT_ONLY_ = textOnly;
       break;
     }
 
     var retryable = status === 0 || status === 429 || status === 500 || status === 503 || status === 504;
     if (retryable && attempt < maxRetries) {
-      // Exponential backoff with jitter, capped so the whole run stays well inside Apps Script's 6-minute limit.
+      // Exponential backoff with jitter.
       var delayTime = Math.min(maxDelay, baseDelay * Math.pow(2, attempt)) + Math.floor(Math.random() * 1000);
+      // No point waiting for an attempt that the time limit above would refuse.
+      if (elapsedSeconds() + delayTime / 1000 > CONFIG.GEMINI_LAST_ATTEMPT_SECONDS) throw outOfTime(attempt + 1);
       Logger.log('⚠️ Gemini ' + model + ' failed (HTTP ' + status + '). Retrying in ' + Math.round(delayTime / 1000) + 's... (Attempt ' + (attempt + 1) + '/' + maxRetries + ')');
       Utilities.sleep(delayTime);
     } else {
@@ -938,7 +1205,8 @@ function getOrCreateArchiveFolder_() {
   return folder;
 }
 
-function saveDigestRecord_(digest, dateLabel, edition) {
+// sources (optional): where the run started reading and the emails it read, kept for checking a digest later.
+function saveDigestRecord_(digest, dateLabel, edition, sources) {
   const folder  = getOrCreateArchiveFolder_();
   const tz      = Session.getScriptTimeZone();
   const stamp   = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd_HHmm');
@@ -950,6 +1218,7 @@ function saveDigestRecord_(digest, dateLabel, edition) {
     edition:     edition,
     generatedAt: new Date().toISOString(),
   };
+  if (sources) record.sources = sources;
 
   const text = JSON.stringify(record);
   const file = folder.createFile(fileName, text, MimeType.PLAIN_TEXT);
@@ -1547,27 +1816,30 @@ function setupDailyTriggers() {
     .inTimezone(Session.getScriptTimeZone())
     .create();
 
-  // Evening Trigger: Set to 7:30 PM (19:30)
+  // Evening Trigger: near 9:15 PM (see EVENING_TRIGGER_HOUR)
   ScriptApp.newTrigger('generateBloombergBrief')
     .timeBased()
     .everyDays(1)
-    .atHour(19)
-    .nearMinute(30)
+    .atHour(CONFIG.EVENING_TRIGGER_HOUR)
+    .nearMinute(CONFIG.EVENING_TRIGGER_MINUTE)
     .inTimezone(Session.getScriptTimeZone())
     .create();
 
-  Logger.log('✅ Both daily triggers systematically configured for 8:30 AM and 7:30 PM');
+  Logger.log('✅ Daily triggers set for about ' + CONFIG.TRIGGER_HOUR + ':30 and ' +
+    CONFIG.EVENING_TRIGGER_HOUR + ':' + ('0' + CONFIG.EVENING_TRIGGER_MINUTE).slice(-2) +
+    ' (Google runs each within about 15 minutes of that).');
 }
 
 function removeDailyTriggers() {
   requireEditor_();
   const triggers = ScriptApp.getProjectTriggers();
   for (let i = 0; i < triggers.length; i++) {
-    if (triggers[i].getHandlerFunction() === 'generateBloombergBrief') {
+    const handler = triggers[i].getHandlerFunction();
+    if (handler === 'generateBloombergBrief' || handler === 'retryBloombergBrief') {
       ScriptApp.deleteTrigger(triggers[i]);
     }
   }
-  Logger.log('🛑 All daily triggers for generateBloombergBrief removed.');
+  Logger.log('🛑 All daily triggers for generateBloombergBrief (and any pending retry) removed.');
 }
 
 // ── HELPERS ──────────────────────────────────────────────────
@@ -1583,14 +1855,14 @@ function escapeHtml_(str) {
     .replace(/>/g, '&gt;');
 }
 
-function sendFailureAlert_(err) {
+function sendFailureAlert_(err, note) {
   const email = CONFIG.NOTIFY_EMAIL || '';
   if (!email) return;
   try {
     GmailApp.sendEmail(
       email,
       '⚠ Bloomberg Brief Generation Failed',
-      'Error: ' + err.message + '\n\nCheck logs at https://script.google.com'
+      'Error: ' + err.message + (note ? '\n\n' + note : '') + '\n\nCheck logs at https://script.google.com'
     );
   } catch(e) {
     Logger.log('Could not send alert email: ' + e.message);

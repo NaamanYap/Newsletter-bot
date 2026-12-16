@@ -16,7 +16,11 @@ This entire project requires $0 and leverages Google's free API keys, Bloomberg'
 4. **Deliver** — sends a short Telegram message (section and story count) with an **Open Wire Room** button that opens the digest as a reading page inside Telegram.
 5. **Alert** — if anything fails, emails the error to `NOTIFY_EMAIL` and stops.
 
-Two time-based triggers run it daily at 08:30 and 19:30 in the script's timezone (set in `appsscript.json`; mine is `Asia/Singapore`). You can edit `setupDailyTriggers()` to choose what time you want to receive the messages.
+Two time-based triggers run it daily at about 08:30 and 21:15 in the script's timezone (set in `appsscript.json`; mine is `Asia/Singapore`), so the morning digest gets Bloomberg's Morning Briefing Asia and Evening Briefing Americas, and the evening one gets Evening Briefing Asia and Morning Briefing Americas (which lands around 19:40–20:20 Singapore time). Change `TRIGGER_HOUR` and `EVENING_TRIGGER_HOUR`/`EVENING_TRIGGER_MINUTE`, then run `setupDailyTriggers()` again: pushing code doesn't move existing triggers.
+
+Apps Script stops any run at 6 minutes. Gemini retries leave the images out and stop in time to end with an error and an alert email. Each scheduled run also sets up a one-off `retryBloombergBrief` trigger 10 minutes later and removes it once it finishes, so a run that is killed outright is tried once more, without images and only if the first run really did not finish. If even that fails, the next scheduled run emails an alert.
+
+Every Bloomberg newsletter comes from "Bloomberg" with a headline as its subject, so the script reads each one's name from its footer ("…subscribed to Bloomberg's Morning Briefing Americas newsletter"). The four regional briefings get their section titles from that, and any briefing section Gemini makes up is dropped or retitled. Each saved digest records where it started reading and the emails it read (`sources`).
 
 ### The Wire Room
 
@@ -74,7 +78,12 @@ Edit the `CONFIG` block at the top of `Code.gs`. The main settings:
 | `GEMINI_FALLBACK_MODEL` | `gemini-3.5-flash-lite` | Model used for retries when the main one is busy |
 | `TRIGGER_HOUR` | `8` | Hour of the morning run |
 | `LOOKBACK_HOURS` | `12` | How far back a Refresh or a run from the editor reads; scheduled digests read from the previous scheduled run |
-| `MAX_LOOKBACK_HOURS` | `24` | The furthest back a scheduled digest reads, e.g. after a missed run |
+| `EVENING_TRIGGER_HOUR` / `EVENING_TRIGGER_MINUTE` | `21` / `15` | Time of the evening run |
+| `MAX_LOOKBACK_HOURS` | `14` | The furthest back a scheduled digest reads, e.g. after a missed run |
+| `RETRY_AFTER_MINUTES` | `10` | When a scheduled run that didn't finish is tried again |
+| `GEMINI_LAST_ATTEMPT_SECONDS` | `210` | No new Gemini request starts after this point in a run |
+| `IMAGE_COPY_STOP_SECONDS` | `320` | Copying matched images to Drive stops here; the rest keep their Bloomberg links |
+| `GEMINI_TEXT_ONLY_AFTER_SECONDS` | `120` | Retries after this point (or from the third attempt) leave out the images |
 | `MAX_EMAILS` | `30` | Newest threads per Gmail search |
 | `MAX_BODY_CHARS` | `12500` | Text kept from each newsletter |
 | `NOTIFY_EMAIL` | — | Where failure alerts go |
