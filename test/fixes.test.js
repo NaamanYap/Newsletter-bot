@@ -1,8 +1,10 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const { load } = require('./load');
 const J = (x) => JSON.parse(JSON.stringify(x));
-const KEY = 'AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q';
-const TOKEN = '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0';
+// Made up, and assembled at run time so secret scanners don't take them for a real Google key or bot token.
+const FAKE = 'FAKE_TEST_VALUE_NOT_A_SECRET';
+const KEY = 'AI' + 'za' + FAKE + 'xxxxx';
+const TOKEN = '1234567' + '89:' + 'AA' + FAKE + 'xxxxx';
 
 // ---- Fix 1: a retry skips image work ----
 function stubBuild(g, retry) {
@@ -87,9 +89,9 @@ test('redactSecrets_', () => {
   const r = g.redactSecrets_;
   assert.doesNotMatch(r('Exception: https://generativelanguage.googleapis.com/v1beta/models/m:generateContent?key=' + KEY + ' timed out'), /AIza/);
   assert.match(r('x?foo=1&key=' + KEY + '&b=2'), /key=<redacted>&b=2/);
-  assert.doesNotMatch(r('fetch https://api.telegram.org/bot' + TOKEN + '/sendMessage failed'), /AAHdq|123456789/);
+  assert.doesNotMatch(r('fetch https://api.telegram.org/bot' + TOKEN + '/sendMessage failed'), /FAKE_TEST|123456789/);
   assert.match(r('https://api.telegram.org/bot' + TOKEN + '/sendMessage'), /\/sendMessage/);
-  assert.doesNotMatch(r('bare ' + TOKEN + ' here ' + KEY), /AAHdq|AIza/);
+  assert.doesNotMatch(r('bare ' + TOKEN + ' here ' + KEY), /FAKE_TEST/);
   assert.equal(r(null), ''); assert.equal(r(undefined), '');
   assert.equal(r('HTTP 503: model overloaded, 12:30'), 'HTTP 503: model overloaded, 12:30');
 });
@@ -107,7 +109,7 @@ test('callGemini_ network exception does not leak the key into the thrown error'
 test('telegramApi_ error does not leak the token', () => {
   const g = load();
   g.ctx.UrlFetchApp = { fetch: () => ({ getResponseCode: () => 401, getContentText: () => 'bad https://api.telegram.org/bot' + TOKEN + '/x' }) };
-  assert.throws(() => g.run('telegramApi_')(TOKEN, 'x', {}), (e) => !/AAHdq/.test(e.message));
+  assert.throws(() => g.run('telegramApi_')(TOKEN, 'x', {}), (e) => !/FAKE_TEST/.test(e.message));
 });
 
 // ---- Fix 4: chat keywords ----
