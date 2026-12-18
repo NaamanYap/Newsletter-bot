@@ -132,6 +132,14 @@ Run `clasp login`, then create a `.clasp.json` (gitignored) holding your script 
 
 `clasp push` uploads `Code.gs` and `appsscript.json` (`.claspignore` keeps everything else out). If you also edit settings in the online editor, `clasp pull` into a spare folder first and compare, so a push doesn't overwrite them. Redeploy the Wire Room afterwards (`clasp deploy -i <deploymentId>`, or a new version from **Manage deployments**).
 
+Before a push, run the tests with Node 18 or later (no install needed):
+
+```bash
+node --test
+```
+
+They load the real `Code.gs` with stand-ins for Gmail, Drive and the other Apps Script services, and cover briefing titles and section fix-up, story matching, JSON repair, lookback cutoffs, retries, alerts and secret redaction. `.claspignore` keeps them out of Apps Script.
+
 ---
 
 ## Limitations
@@ -150,6 +158,7 @@ Run `clasp login`, then create a `.clasp.json` (gitignored) holding your script 
 ├── Code.gs           # All script logic, including the Wire Room page templates
 ├── appsscript.json   # Apps Script manifest (timezone, web app settings)
 ├── .claspignore      # Limits clasp push to Code.gs and appsscript.json
+├── test/             # node --test suite run against the real Code.gs
 ├── README.md
 ├── LICENSE
 └── .gitignore

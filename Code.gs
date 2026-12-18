@@ -118,6 +118,14 @@ function runBrief_(e, isRetry) {
     const dateLabel = built.dateLabel;
     const file      = built.file;
 
+    // A brief built without any newsletter still succeeds on the news feeds alone, so this would otherwise go unseen.
+    // Only zero is flagged: emails whose newsletter name can't be read (alerts, regional editions) are common.
+    // A retry would only repeat the alert the first run already sent.
+    if (fromTrigger && !isRetry && !built.emailCount) {
+      sendFailureAlert_(new Error('No Bloomberg emails were found for this brief. Check that the newsletters still ' +
+        'reach Gmail.'), '', '⚠ Bloomberg Brief: no newsletters found');
+    }
+
     const webAppUrl = getWebAppUrl_();
     if (!webAppUrl) {
       throw new Error(
@@ -141,7 +149,7 @@ function runBrief_(e, isRetry) {
     Logger.log('✅ Done! Digest saved and link sent to Telegram.');
 
   } catch (err) {
-    Logger.log('❌ Error: ' + err.message);
+    Logger.log('❌ Error: ' + redactSecrets_(err.message));
     sendFailureAlert_(err, retryTriggerId
       ? 'The brief will be tried once more in about ' + CONFIG.RETRY_AFTER_MINUTES + ' minutes.'
       : '');
@@ -223,7 +231,8 @@ function buildDigest_(edition, cutoff) {
   // Ids are numbered across both sources so Gemini sees one IMAGES list.
   const candidates = emails.images.concat(feeds.images);
   candidates.forEach(function(img, i) { img.id = 'img' + (i + 1); });
-  const images = candidates.length ? downloadImages_(candidates) : [];
+  // A retry's Gemini request never includes images (see TEXT_ONLY_RUN_), so downloading them would only use up time.
+  const images = candidates.length && !TEXT_ONLY_RUN_ ? downloadImages_(candidates) : [];
 
   // 2. Summarize with Gemini → structured digest JSON, then swap image ids for the real images and copy them to Drive
   Logger.log('🤖 Calling Gemini API…');
@@ -239,7 +248,7 @@ function buildDigest_(edition, cutoff) {
   Logger.log('💾 Saving digest to Drive…');
   const file = saveDigestRecord_(digest, dateLabel, edition, { readFrom: cutoff.toISOString(), emails: emails.sources });
 
-  return { digest: digest, dateLabel: dateLabel, file: file };
+  return { digest: digest, dateLabel: dateLabel, file: file, emailCount: emails.list.length };
 }
 
 function fetchBloombergEmails_(cutoff) {
@@ -462,7 +471,8 @@ function fetchNewsFeeds_(cutoff) {
     }
   });
 
-  fillImagesFromArticlePages_(images);
+  // Skipped in a retry, which sends no images: each lookup is a page fetch.
+  if (!TEXT_ONLY_RUN_) fillImagesFromArticlePages_(images);
   // Drop items whose page had no picture, and page pictures that repeat one already listed.
   images = images.filter(function(img) {
     const fromPage = !!img.link;
@@ -966,7 +976,7 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images, source
   }
   var textOnlyPayload = imageList ? makePayload(false) : null;
   var payload = TEXT_ONLY_RUN_ && textOnlyPayload ? textOnlyPayload : makePayload(!!imageList);
-  if (payload === textOnlyPayload) Logger.log('↳ Retry run: asking Gemini without images.');
+  if (TEXT_ONLY_RUN_) Logger.log('↳ Retry run: asking Gemini without images.');
 
   // Now and then Gemini returns a digest that isn't valid JSON (an unescaped quote in a headline, say).
   // Asking again usually fixes it, so try once more on the faster model if there's time left.
@@ -1082,7 +1092,17 @@ function endsJsonString_(text, from) {
   var rest = text.slice(from);
   if (/^\s*$/.test(rest)) return true;            // end of the reply
   if (/^\s*[:}\]]/.test(rest)) return true;       // after a key, or the last value in an object/array
-  return /^\s*,\s*["{\[\]}\d\-tfn]/.test(rest);   // a comma, then the next key or value
+  return /^\s*,\s*(["{\[\]}\d\-]|(true|false|null)\b)/.test(rest);   // a comma, then the next key or value
+}
+
+// Strips API keys and bot tokens from text that is logged or emailed: the Gemini key sits in the request URL and the
+// Telegram token in its path, and fetch errors often quote the URL.
+function redactSecrets_(text) {
+  return String(text == null ? '' : text)
+    .replace(/(api\.telegram\.org\/(?:file\/)?bot)[^\/\s"'<>]+/gi, '$1<redacted>')
+    .replace(/([?&]key=)[^&\s"'<>]+/gi, '$1<redacted>')
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{30,}/g, '<redacted>')   // a bare Telegram bot token
+    .replace(/\bAIza[0-9A-Za-z_-]{30,}/g, '<redacted>');      // a bare Google API key
 }
 
 // Sends a generateContent request and returns the reply text, retrying while Gemini is busy.
@@ -1140,7 +1160,7 @@ function callGemini_(payload, maxRetries, models, textOnlyPayload) {
     } catch (e) {
       // Timeouts and dropped connections surface as exceptions; treat them like a busy server.
       status = 0;
-      errorText = String(e);
+      errorText = redactSecrets_(e);
     }
 
     // A 404 means Google has retired the model. Drop it and carry on with the others, without using up an attempt,
@@ -1167,7 +1187,7 @@ function callGemini_(payload, maxRetries, models, textOnlyPayload) {
       Logger.log('⚠️ Gemini ' + model + ' failed (HTTP ' + status + '). Retrying in ' + Math.round(delayTime / 1000) + 's... (Attempt ' + (attempt + 1) + '/' + maxRetries + ')');
       Utilities.sleep(delayTime);
     } else {
-      throw new Error('Gemini API returned HTTP ' + status + ' after ' + (attempt + 1) + ' attempt(s): ' + errorText);
+      throw new Error('Gemini API returned HTTP ' + status + ' after ' + (attempt + 1) + ' attempt(s): ' + redactSecrets_(errorText));
     }
   }
 
@@ -1352,7 +1372,7 @@ function refreshWireRoom(refreshKey) {
     Logger.log('✅ Live digest saved.');
     return pageData_(loadDigestRecord_(built.file.getId()), true);
   } catch (err) {
-    Logger.log('❌ Live refresh failed: ' + err.message);
+    Logger.log('❌ Live refresh failed: ' + redactSecrets_(err.message));
     throw err;
   } finally {
     lock.releaseLock();
@@ -1458,7 +1478,7 @@ function telegramApi_(botToken, method, payload) {
   });
   const status = response.getResponseCode();
   if (status !== 200) {
-    throw new Error(`Telegram error (HTTP ${status}): ${response.getContentText()}`);
+    throw new Error(`Telegram error (HTTP ${status}): ${redactSecrets_(response.getContentText())}`);
   }
   return JSON.parse(response.getContentText());
 }
@@ -1486,7 +1506,7 @@ function doPost(e) {
     if (!claimUpdate_(update.update_id)) return done;
     handleChatMessage_(update.message);
   } catch (err) {
-    Logger.log('❌ Chat message failed: ' + err.message);
+    Logger.log('❌ Chat message failed: ' + redactSecrets_(err.message));
   }
   return done;
 }
@@ -1529,7 +1549,7 @@ function handleChatMessage_(message) {
     answer = formatChatAnswer_(answerQuestion_(text));
   } catch (err) {
     // The error stays in the log: some fetch errors quote the request URL, which holds the API key.
-    Logger.log('❌ Could not answer "' + text + '": ' + err.message);
+    Logger.log('❌ Could not answer "' + text + '": ' + redactSecrets_(err.message));
     answer = 'Sorry, I couldn’t answer that just now. Gemini may be busy, so try again in a minute.';
   }
   reply(answer);
@@ -1671,8 +1691,13 @@ const CHAT_STOPWORDS = (
 
 // Matches text mentioning any meaningful word of the question; "tariff" also matches "tariffs".
 function keywordMatcher_(text) {
+  // Two-letter words are dropped as too common ("is", "of"), but AI, US, EU, UK, UN are real keywords. They count
+  // only when typed in capitals, and not at all in an all-capitals question, where every word would qualify.
+  const shortWords = /[a-z]/.test(text) ? (String(text).match(/\b[A-Z]{2}\b/g) || []).filter(function(w) {
+    return !/^(IS|OF|TO|IN|ON|AT|BY|OR|AN|AS|IF|ME|MY|NO|SO|UP|WE|BE|DO|GO|HE|AM)$/.test(w);
+  }).map(function(w) { return w.toLowerCase(); }) : [];
   const words = String(text).toLowerCase().split(/[^a-z0-9]+/).filter(function(w, i, all) {
-    return w.length >= 3 && CHAT_STOPWORDS.indexOf(w) === -1 && all.indexOf(w) === i;
+    return (w.length >= 3 || shortWords.indexOf(w) >= 0) && CHAT_STOPWORDS.indexOf(w) === -1 && all.indexOf(w) === i;
   });
   if (!words.length) return function() { return false; };
   const re = new RegExp('\\b(' + words.join('|') + ')', 'i');
@@ -1764,6 +1789,7 @@ function connectTelegramWebhook_(replaceOther) {
   telegramApi_(botToken, 'setMyCommands', { commands: [
     { command: 'new',  description: 'Start a new conversation' },
     { command: 'help', description: 'What you can ask' },
+    { command: 'link', description: 'Link to add the Wire Room to your home screen' },
   ] });
   Logger.log('✅ Connected. Send the bot a question in Telegram to try it.');
 }
@@ -1855,17 +1881,17 @@ function escapeHtml_(str) {
     .replace(/>/g, '&gt;');
 }
 
-function sendFailureAlert_(err, note) {
+function sendFailureAlert_(err, note, subject) {
   const email = CONFIG.NOTIFY_EMAIL || '';
   if (!email) return;
   try {
     GmailApp.sendEmail(
       email,
-      '⚠ Bloomberg Brief Generation Failed',
-      'Error: ' + err.message + (note ? '\n\n' + note : '') + '\n\nCheck logs at https://script.google.com'
+      subject || '⚠ Bloomberg Brief Generation Failed',
+      'Error: ' + redactSecrets_(err.message) + (note ? '\n\n' + note : '') + '\n\nCheck logs at https://script.google.com'
     );
   } catch(e) {
-    Logger.log('Could not send alert email: ' + e.message);
+    Logger.log('Could not send alert email: ' + redactSecrets_(e.message));
   }
 }
 
