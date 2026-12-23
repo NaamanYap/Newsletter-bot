@@ -24,8 +24,9 @@ Every Bloomberg newsletter comes from "Bloomberg" with a headline as its subject
 
 ### The Wire Room
 
-The Wire Room is the script's web app. It shows the digest as a page with sections, stories, images and a quick-hits list (tap a quick hit to jump to its story). From there you can:
+The Wire Room is the script's web app. It shows the digest as a page with sections, stories, images and a quick-hits list (tap a quick hit to jump to its story). The evening edition leaves out stories that only repeat that morning's: they go in a closed list at the end of the page. Morning stories with a new development stay in and are tagged **Update**. From there you can:
 
+- open **Unread** for the stories you haven't opened yet,
 - open the **Archive** of past digests, and
 - tap **Refresh** to build a fresh digest on the spot. A tap within `MIN_REFRESH_MINUTES` of the last digest returns that one instead of calling Gemini again.
 
@@ -60,7 +61,7 @@ In the Apps Script editor, go to **Project Settings → Script Properties** and 
 | `TELEGRAM_CHAT_ID` | Your chat ID |
 | `WEBAPP_URL` | The Wire Room's `/exec` URL (from step 4) |
 
-The script adds its own properties as it runs (`REFRESH_KEY`, `WEBHOOK_SECRET`, `ARCHIVE_FOLDER_ID`, `IMAGE_FOLDER_ID`, `LATEST_FILE_ID`); leave those alone.
+The script adds its own properties as it runs (`REFRESH_KEY`, `WEBHOOK_SECRET`, `ARCHIVE_FOLDER_ID`, `IMAGE_FOLDER_ID`, `LATEST_FILE_ID`, `MORNING_FILE_ID`); leave those alone.
 
 ### 4. Deploy the Wire Room
 
@@ -138,12 +139,13 @@ Before a push, run the tests with Node 18 or later (no install needed):
 node --test
 ```
 
-They load the real `Code.gs` with stand-ins for Gmail, Drive and the other Apps Script services, and cover briefing titles and section fix-up, story matching, JSON repair, lookback cutoffs, retries, alerts and secret redaction. `.claspignore` keeps them out of Apps Script.
+They load the real `Code.gs` with stand-ins for Gmail, Drive and the other Apps Script services, and cover briefing titles and section fix-up, story matching, morning repeats, JSON repair, lookback cutoffs, retries, alerts and secret redaction. `.claspignore` keeps them out of Apps Script.
 
 ---
 
 ## Limitations
 
+- Gemini decides which evening stories only repeat the morning's, and can get some wrong. Run `previewMorningRepeats` in the editor to see how it sorts the latest evening edition; it changes nothing. If the check fails or the run is short of time, the brief goes out with every story in place. A Refresh is never compared.
 - Gmail search relies on Bloomberg's current sender domains and subject lines; these change occasionally.
 - RSS feeds only give headlines and short summaries, and outlets sometimes move or drop their feeds.
 - Summary quality is bounded by what Gemini extracts. Treat it as a reading aid, not a source of record.
