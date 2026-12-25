@@ -1112,7 +1112,7 @@ function summarizeWithGemini_(emailContent, hasEmails, dateLabel, images, source
     'Never title a section MORNING BRIEFING or EVENING BRIEFING unless an email in this batch has that Section title, never split one briefing email into two sections, ' +
     'and never use a briefing title for any other newsletter.\n' +
     'After the emails may come NEWS FEED blocks from the RSS feeds of other outlets. Give EVERY feed in the NEWS FEEDS IN THIS BATCH list its own section after the Bloomberg ones, ' +
-    'titled with its name in capitals and the emoji 📰 (e.g. "📰 BBC NEWS", "📰 FINANCIAL TIMES"). Never merge two feeds into one section or fold a feed into a Bloomberg section. ' +
+    'titled with just its name in capitals (e.g. "BBC NEWS", "FINANCIAL TIMES") and 📰 as its emoji. Never put an emoji in a title. Never merge two feeds into one section or fold a feed into a Bloomberg section. ' +
     'Feed items are often only a headline and a line or two: write article bodies only from what is given, shorter if needed, and never pad with outside knowledge. ' +
     'Write up each distinct feed item as its own article. Only an item that repeats a story already covered is skipped (merge its new facts into that article); ' +
     'a feed keeps its section as long as it has at least one item that is not a repeat.\n\n' +
@@ -1522,11 +1522,20 @@ function renderDigestHtml_(record, refreshKey) {
     .split('%%DIGEST_JSON%%').join(dataJson);
 }
 
+// Section titles are shown without a leading emoji. Gemini sometimes puts one there, and digests saved before
+// December 25, 2026 have 📰 in front of every news feed's name.
+function plainTitle_(title) {
+  const text = String(title || '');
+  return text.replace(/^[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\uFE0F\u200D\s]+/u, '') || text;
+}
+
 // What the Wire Room page needs to draw a digest — embedded on load, and returned by refreshWireRoom.
 function pageData_(record, fresh) {
   const digest = record.digest || {};
   return {
-    sections:     digest.sections || [], // Drive copies arrive afterwards, from wireRoomImages
+    sections:     (digest.sections || []).map(function(s) {
+      return Object.assign({}, s, { title: plainTitle_(s.title) });
+    }), // Drive copies arrive afterwards, from wireRoomImages
     quickHits:    digest.quickHits || [],
     repeats:      digest.repeats || [],
     dateLabel:    record.dateLabel || '',
@@ -2257,7 +2266,6 @@ const WIRE_ROOM_TEMPLATE = `<!DOCTYPE html>
   .article .hit{margin:0;max-width:65ch;font-size:14px;line-height:1.4;color:var(--ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
   .article.expanded .hit{display:none;}
   .article.has-hit:not(.expanded) .body{display:none;}
-  .article.has-hit:not(.expanded) .art-fig{display:none;}
   .tag{display:inline-block;margin-right:7px;font-family:var(--sans);font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-muted);border:1px solid var(--hairline);padding:1px 5px 0;border-radius:3px;vertical-align:1px;}
   .section-nav .n{margin-left:5px;font-weight:400;color:var(--ink-muted);font-variant-numeric:tabular-nums;}
   .since{margin:-14px 0 20px;font-size:13px;line-height:1.45;color:var(--ink-muted);}
@@ -2376,9 +2384,12 @@ const WIRE_ROOM_TEMPLATE = `<!DOCTYPE html>
   function saveRead(){ try { localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(readSet))); } catch (e) {} }
 
   var SMALL_WORDS = ['a', 'and', 'for', 'in', 'of', 'on', 'the', 'to'];
+  // Names whose capitals title case would lose.
+  var NAME_WORDS = { bbc: 'BBC', marketwatch: 'MarketWatch' };
 
   function titleCase(t){
     return String(t || '').toLowerCase().split(' ').map(function(w, i){
+      if (NAME_WORDS.hasOwnProperty(w)) return NAME_WORDS[w];
       if (!w || (i > 0 && SMALL_WORDS.indexOf(w) !== -1)) return w;
       return w.charAt(0).toUpperCase() + w.slice(1);
     }).join(' ');
