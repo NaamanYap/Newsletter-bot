@@ -1,0 +1,3 @@
+project.manifest = manifest.xml
+# Only source/ is compiled. By default every .mc file in the project is, including Config.example.mc.
+base.sourcePath = source

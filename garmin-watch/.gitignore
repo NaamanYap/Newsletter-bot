@@ -1,0 +1,9 @@
+# Holds the feed's address and key.
+source/Config.mc
+# Build output and the signing key.
+bin/
+*.prg
+*.iq
+developer_key*
+*.der
+.clasp.json
